@@ -38,6 +38,7 @@ public final class AppConfig {
     public static final String KEY_SERVER_URL = "serverUrl";
     public static final String KEY_SERVER_KEY = "serverKey";
     public static final String KEY_GAODE_WEB_KEY = "gaodeWebKey";
+    public static final int MAX_WATERMARK_LINE_WIDTH_DP = 260;
 
     private static JSONObject cached;
 

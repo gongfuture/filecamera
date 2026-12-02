@@ -7,6 +7,8 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.text.StaticLayout;
+import android.text.TextPaint;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -156,6 +158,7 @@ public final class WatermarkBitmapRenderer {
         int color;
         boolean bold;
         boolean center;
+        final List<String> lines = new ArrayList<>();
     }
 
     private static final class Section {
@@ -176,16 +179,30 @@ public final class WatermarkBitmapRenderer {
             return maxTextWidth + padH * 2 + iconWidth;
         }
 
-        void measure() {
-            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        void measure(float maxLineWidth) {
+            TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
             maxTextWidth = 0;
             float total = 0;
+            int layoutWidth = Math.max(1, Math.round(maxLineWidth));
             for (Row row : rows) {
                 paint.setTextSize(row.size);
                 paint.setTypeface(row.bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-                maxTextWidth = Math.max(maxTextWidth, paint.measureText(row.text));
+                StaticLayout layout = StaticLayout.Builder.obtain(
+                                row.text, 0, row.text.length(), paint, layoutWidth)
+                        .setIncludePad(true)
+                        .build();
+                row.lines.clear();
+                for (int i = 0; i < layout.getLineCount(); i++) {
+                    int end = layout.getLineEnd(i);
+                    while (end > layout.getLineStart(i)
+                            && (row.text.charAt(end - 1) == '\n' || row.text.charAt(end - 1) == '\r')) {
+                        end--;
+                    }
+                    row.lines.add(row.text.substring(layout.getLineStart(i), end));
+                    maxTextWidth = Math.max(maxTextWidth, layout.getLineWidth(i));
+                }
                 Paint.FontMetrics fm = paint.getFontMetrics();
-                total += (fm.descent - fm.ascent) + lineSpacing;
+                total += row.lines.size() * ((fm.descent - fm.ascent) + lineSpacing);
             }
             textHeight = total + padV * 2;
             measuredHeight = Math.max(textHeight, iconHeight);
@@ -215,16 +232,18 @@ public final class WatermarkBitmapRenderer {
                 paint.setColor(row.color);
                 paint.setTypeface(row.bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 Paint.FontMetrics fm = paint.getFontMetrics();
-                float baseline = y - fm.ascent;
-                if (row.center) {
-                    paint.setTextAlign(Paint.Align.CENTER);
-                    canvas.drawText(row.text, textLeft + textWidth / 2f, baseline, paint);
-                    paint.setTextAlign(Paint.Align.LEFT);
-                } else {
-                    paint.setTextAlign(Paint.Align.LEFT);
-                    canvas.drawText(row.text, textLeft + padH, baseline, paint);
+                for (String line : row.lines) {
+                    float baseline = y - fm.ascent;
+                    if (row.center) {
+                        paint.setTextAlign(Paint.Align.CENTER);
+                        canvas.drawText(line, textLeft + textWidth / 2f, baseline, paint);
+                        paint.setTextAlign(Paint.Align.LEFT);
+                    } else {
+                        paint.setTextAlign(Paint.Align.LEFT);
+                        canvas.drawText(line, textLeft + padH, baseline, paint);
+                    }
+                    y += (fm.descent - fm.ascent) + lineSpacing;
                 }
-                y += (fm.descent - fm.ascent) + lineSpacing;
             }
         }
     }
@@ -259,7 +278,7 @@ public final class WatermarkBitmapRenderer {
             row.center = true;
             s.rows.add(row);
         }
-        s.measure();
+        s.measure(AppConfig.MAX_WATERMARK_LINE_WIDTH_DP * density * scale);
         return s;
     }
 
@@ -300,7 +319,7 @@ public final class WatermarkBitmapRenderer {
             }
         }
         if (s.rows.isEmpty()) return null;
-        s.measure();
+        s.measure(AppConfig.MAX_WATERMARK_LINE_WIDTH_DP * density * scale);
         return s;
     }
 

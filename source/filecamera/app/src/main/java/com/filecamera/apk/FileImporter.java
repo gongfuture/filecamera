@@ -41,6 +41,7 @@ import java.util.List;
  *   ④ 事务：INSERT INTO file SELECT ... FROM pending_file ; DELETE FROM pending_file  // 可见性 0/1 切换
  * </pre>
  * 任何一步崩掉，用户都不会看到"半张照片"：要么查不到，要么完整。
+ * 拍照在按下快门时就先写 pending，录像在开录前也同样先注册；只有正式提交才注销。
  *
  * <p><b>待执行任务表</b>：v7 起 pending_file 同时承载 `op = import/copy/delete` 三种任务。
  * 导入/复制是"先写任务 → 搬文件 → 事务里 INSERT file + DELETE 任务"；
@@ -85,6 +86,78 @@ public class FileImporter {
         return doImport(IdGenerator.get_id_by_time(), sourceFile, dirId, displayName);
     }
 
+    /** 一次拍照的入库票据：按下快门时先注册，JPEG 可以随后才落盘。 */
+    public static final class PhotoTicket {
+        public final String fileId;
+        public final String realFileName;
+        public final File sourceFile;
+        public final String displayName;
+        public final String parentDirId;
+
+        PhotoTicket(String fileId, String realFileName, File sourceFile,
+                    String displayName, String parentDirId) {
+            this.fileId = fileId;
+            this.realFileName = realFileName;
+            this.sourceFile = sourceFile;
+            this.displayName = displayName;
+            this.parentDirId = parentDirId;
+        }
+    }
+
+    /** 按下快门即登记目标目录和临时路径，避免已落盘的 JPEG 没有恢复依据。 */
+    public PhotoTicket beginPhoto(File sourceFile, String dirId, String displayName) throws Exception {
+        if (sourceFile == null) throw new IOException("照片路径不可用");
+        String targetDirId = (dirId == null || dirId.trim().isEmpty()) ? "root" : dirId;
+        if (dbHelper.db_get("SELECT id FROM dir WHERE id = ?", new JSONArray().put(targetDirId)) == null) {
+            throw new Exception("文件夹不存在");
+        }
+        if (displayName == null || displayName.trim().isEmpty()) {
+            displayName = sourceFile.getName();
+        }
+
+        String fileId = IdGenerator.get_id_by_time();
+        String finalName;
+        String realFileName;
+        synchronized (NAME_LOCK) {
+            finalName = dedupeName(targetDirId, displayName);
+            String extension = extensionOf(finalName);
+            realFileName = extension.isEmpty() ? fileId : fileId + "." + extension;
+            dbHelper.db_run("INSERT INTO pending_file (" + COLUMNS + ",tmp_photo_path,tmp_icon_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    new JSONArray()
+                            .put(fileId).put(finalName).put(targetDirId).put("file")
+                            .put(realFileName).put(fileId + "_icon.png")
+                            .put(System.currentTimeMillis()).put(getSeqNumberFromString(baseNameOf(finalName)))
+                            .put(0L).put(extension).put(sourceFile.getAbsolutePath()).put(""));
+        }
+        return new PhotoTicket(fileId, realFileName, sourceFile, finalName, targetDirId);
+    }
+
+    /** 处理完成后沿用快门时的文件 id、名称和 pending 行提交。 */
+    public JSONObject finishPhoto(PhotoTicket ticket) throws Exception {
+        if (ticket == null) throw new IOException("拍照任务不可用");
+        return doImport(ticket.fileId, ticket.sourceFile, ticket.parentDirId, ticket.displayName, true);
+    }
+
+    /** 仅在没有任何已捕获文件时撤销空任务；有内容则留给启动恢复。 */
+    public void abortPhoto(PhotoTicket ticket) {
+        if (ticket == null) return;
+        File target = new File(dataDirectory(), ticket.realFileName);
+        boolean hasSource = ticket.sourceFile.isFile() && ticket.sourceFile.length() > 0;
+        boolean hasTarget = target.isFile() && target.length() > 0;
+        if (hasSource || hasTarget) {
+            Log.i(TAG, "照片已有落盘内容，保留待恢复任务: " + ticket.fileId);
+            return;
+        }
+        try {
+            dbHelper.db_run("DELETE FROM pending_file WHERE id = ?", new JSONArray().put(ticket.fileId));
+        } catch (Exception e) {
+            Log.e(TAG, "撤销空拍照任务失败", e);
+        }
+        deleteQuietly(ticket.sourceFile);
+        deleteQuietly(target);
+        deleteQuietly(new File(iconDirectory(), ticket.fileId + "_icon.png"));
+    }
+
     /**
      * Web 路径：从 content URI 读出内容后入库（「菜单 → 导入文件 / 导入文件夹」使用）。
      *
@@ -102,15 +175,18 @@ public class FileImporter {
             deleteQuietly(temp);
             throw new IOException("读取文件内容失败");
         }
+        boolean imported = false;
         try {
-            return doImport(fileId, temp, dirId, displayName);
+            JSONObject record = doImport(fileId, temp, dirId, displayName);
+            imported = true;
+            return record;
         } finally {
-            deleteQuietly(temp);
+            if (imported) deleteQuietly(temp);
         }
     }
 
     /**
-     * 启动时修复待执行任务（op = import / copy / delete，在后台线程调用）。
+     * 启动时修复待执行任务（op = import / copy / delete）。
      *
      * <p>所有动作幂等：能补完的补完，补不完的清理；物理文件删不掉的保留任务，下次启动再试。
      *
@@ -298,6 +374,11 @@ public class FileImporter {
     // region --- 入库主流程 ---
 
     private JSONObject doImport(String fileId, File sourceFile, String dirId, String displayName) throws Exception {
+        return doImport(fileId, sourceFile, dirId, displayName, false);
+    }
+
+    private JSONObject doImport(String fileId, File sourceFile, String dirId, String displayName,
+                                boolean preRegistered) throws Exception {
         if (sourceFile == null || !sourceFile.isFile() || sourceFile.length() <= 0) {
             throw new IOException("源文件不可用");
         }
@@ -313,7 +394,6 @@ public class FileImporter {
         // 不能各自查到"没人占用"而拿到同一个名字（pending 里的行也算占用，见 dedupeName）。
         String finalName;
         String extension;
-        String namePart;
         String realFileName;
         boolean isImage;
         String realIconName;
@@ -321,21 +401,36 @@ public class FileImporter {
         long seqNumber;
         long size = sourceFile.length();
         synchronized (NAME_LOCK) {
-            finalName = dedupeName(targetDirId, displayName);
-            extension = extensionOf(finalName);
-            namePart = baseNameOf(finalName);
-            realFileName = extension.isEmpty() ? fileId : fileId + "." + extension;
-            isImage = isImageFile(finalName);
-            realIconName = isImage ? fileId + "_icon.png" : "";
-            createTime = System.currentTimeMillis();
-            seqNumber = getSeqNumberFromString(namePart);
+            JSONObject prepared = preRegistered ? dbHelper.db_get(
+                    "SELECT * FROM pending_file WHERE id = ? AND op = 'import'",
+                    new JSONArray().put(fileId)) : null;
+            if (prepared != null) {
+                finalName = prepared.optString("name", displayName);
+                extension = extensionOf(finalName);
+                realFileName = prepared.optString("real_file_name",
+                        extension.isEmpty() ? fileId : fileId + "." + extension);
+                createTime = prepared.optLong("createtime", System.currentTimeMillis());
+                seqNumber = prepared.optLong("seqnumber", getSeqNumberFromString(baseNameOf(finalName)));
+                isImage = isImageFile(finalName);
+                realIconName = isImage ? fileId + "_icon.png" : "";
+                dbHelper.db_run("UPDATE pending_file SET size = ?, tmp_photo_path = ?, real_icon_name = ? WHERE id = ?",
+                        new JSONArray().put(size).put(sourceFile.getAbsolutePath()).put(realIconName).put(fileId));
+            } else {
+                finalName = dedupeName(targetDirId, displayName);
+                extension = extensionOf(finalName);
+                String namePart = baseNameOf(finalName);
+                realFileName = extension.isEmpty() ? fileId : fileId + "." + extension;
+                createTime = System.currentTimeMillis();
+                seqNumber = getSeqNumberFromString(namePart);
+                isImage = isImageFile(finalName);
+                realIconName = isImage ? fileId + "_icon.png" : "";
 
-            // ① 未就绪记录：对外不可见，崩溃后由 repairPendingTasks 处理
-            dbHelper.db_run("INSERT INTO pending_file (" + COLUMNS + ",tmp_photo_path,tmp_icon_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    new JSONArray()
-                            .put(fileId).put(finalName).put(targetDirId).put("file")
-                            .put(realFileName).put(realIconName).put(createTime).put(seqNumber)
-                            .put(size).put(extension).put(sourceFile.getAbsolutePath()).put(""));
+                dbHelper.db_run("INSERT INTO pending_file (" + COLUMNS + ",tmp_photo_path,tmp_icon_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        new JSONArray()
+                                .put(fileId).put(finalName).put(targetDirId).put("file")
+                                .put(realFileName).put(realIconName).put(createTime).put(seqNumber)
+                                .put(size).put(extension).put(sourceFile.getAbsolutePath()).put(""));
+            }
         }
 
         File dataDir = dataDirectory();
@@ -344,50 +439,45 @@ public class FileImporter {
         File iconFile = isImage ? new File(iconDir, realIconName) : null;
         final boolean image = isImage;
 
-        boolean promoted = false;
-        try {
-            // ② 主图落位（同分区 rename；跨分区自动退化为复制）
-            if (!dataDir.isDirectory() && !dataDir.mkdirs()) {
-                throw new IOException("无法创建数据目录");
-            }
-            // 大容量导入最容易踩的坑：内部存储被塞满后所有写入都会失败，
-            // 系统侧的 WebView/SQLite 也会跟着出问题，所以在落盘前就拦住，留出安全余量。
-            if (!hasEnoughSpace(dataDir, size)) {
-                throw new IOException("存储空间不足，剩余 " + (dataDir.getUsableSpace() / (1024 * 1024)) + "MB");
-            }
-            syncFile(sourceFile);
-            if (!moveFile(sourceFile, targetFile) || !targetFile.isFile()) {
-                throw new IOException("照片写入失败");
-            }
+        // ② 主图落位（同分区 rename；跨分区自动退化为复制）
+        if (!dataDir.isDirectory() && !dataDir.mkdirs()) {
+            throw new IOException("无法创建数据目录");
+        }
+        // 大容量导入最容易踩的坑：内部存储被塞满后所有写入都会失败，
+        // 系统侧的 WebView/SQLite 也会跟着出问题，所以在落盘前就拦住，留出安全余量。
+        if (!hasEnoughSpace(dataDir, size)) {
+            throw new IOException("存储空间不足，剩余 " + (dataDir.getUsableSpace() / (1024 * 1024)) + "MB");
+        }
+        syncFile(sourceFile);
+        if (!moveFile(sourceFile, targetFile) || !targetFile.isFile()) {
+            throw new IOException("照片写入失败");
+        }
 
-            // ③ 主图已就位 → 直接按目标文件夹里的主图生成缩略图（失败不阻塞入库，前端有默认图标兜底）
-            String iconWritten = null;
-            if (image) {
-                if (!iconDir.isDirectory()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    iconDir.mkdirs();
-                }
-                byte[] iconBytes = iconMake(targetFile, finalName);
-                if (iconBytes != null && saveFile(iconBytes, iconFile)) {
-                    iconWritten = realIconName;
-                }
+        // ③ 主图已就位 → 直接按目标文件夹里的主图生成缩略图（失败不阻塞入库，前端有默认图标兜底）
+        String iconWritten = null;
+        if (image) {
+            if (!iconDir.isDirectory()) {
+                //noinspection ResultOfMethodCallIgnored
+                iconDir.mkdirs();
             }
-            dbHelper.db_run("UPDATE pending_file SET real_icon_name = ?, tmp_photo_path = ? WHERE id = ?",
-                    new JSONArray()
-                            .put(iconWritten == null ? JSONObject.NULL : iconWritten)
-                            .put("")
-                            .put(fileId));
-
-            // ④ 事务提交：pending → file，可见性在此原子切换
-            promote(fileId);
-            promoted = true;
-            return buildRecord(fileId, finalName, targetDirId, realFileName, iconWritten,
-                    createTime, seqNumber, size, extension);
-        } finally {
-            if (!promoted) {
-                rollback(fileId, sourceFile, targetFile, iconFile);
+            byte[] iconBytes = iconMake(targetFile, finalName);
+            if (iconBytes == null && preRegistered && isJpegFile(finalName)) {
+                throw new IOException("JPEG 无法完整解码，保留任务等待恢复");
+            }
+            if (iconBytes != null && saveFile(iconBytes, iconFile)) {
+                iconWritten = realIconName;
             }
         }
+        dbHelper.db_run("UPDATE pending_file SET real_icon_name = ?, tmp_photo_path = ? WHERE id = ?",
+                new JSONArray()
+                        .put(iconWritten == null ? JSONObject.NULL : iconWritten)
+                        .put("")
+                        .put(fileId));
+
+        // ④ 事务提交：pending → file，可见性在此原子切换；此前任何失败都保留 pending 和文件
+        promote(fileId);
+        return buildRecord(fileId, finalName, targetDirId, realFileName, iconWritten,
+                createTime, seqNumber, size, extension);
     }
 
     /** 事务提交：把 pending_file 里的一行搬进 file 表（INSERT 与 DELETE 同一事务）。 */
@@ -449,31 +539,6 @@ public class FileImporter {
         db.db_run("DELETE FROM pending_file WHERE id IN (" + placeholders + ")", params);
     }
 
-    /** 失败回滚：删掉未就绪记录，把已经移动的主图退回源位置（保留给重试/清理），清掉缩略图。 */
-    private void rollback(String fileId, File sourceFile, File targetFile, File iconFile) {
-        try {
-            dbHelper.db_run("DELETE FROM pending_file WHERE id = ?", new JSONArray().put(fileId));
-        } catch (Exception e) {
-            Log.e(TAG, "回滚 pending_file 失败", e);
-        }
-        try {
-            if (targetFile != null && targetFile.isFile()) {
-                if (sourceFile != null && !sourceFile.exists()) {
-                    moveFile(targetFile, sourceFile);
-                } else {
-                    //noinspection ResultOfMethodCallIgnored
-                    targetFile.delete();
-                }
-            }
-            if (iconFile != null && iconFile.isFile()) {
-                //noinspection ResultOfMethodCallIgnored
-                iconFile.delete();
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "回滚文件失败", e);
-        }
-    }
-
     private JSONObject buildRecord(String fileId, String name, String parentDirId, String realFileName,
                                   String realIconName, long createTime, long seqNumber, long size,
                                   String extension) throws JSONException {
@@ -524,17 +589,19 @@ public class FileImporter {
                 return true;
             }
 
-            // 主图缺失：先尝试从临时文件补位
-            if (!targetFile.isFile()) {
-                File tmp = new File(row.optString("tmp_photo_path", ""));
-                if (tmp.isFile() && moveFile(tmp, targetFile) && targetFile.isFile()) {
-                    Log.i(TAG, "已从临时文件补齐主图: " + id);
-                } else {
-                    // 主图彻底找不回 → 这条记录不可能完整显示，丢弃
-                    Log.w(TAG, "主图缺失，丢弃未就绪记录: " + id);
+            String tmpPath = row.optString("tmp_photo_path", "");
+            File tmp = tmpPath.isEmpty() ? null : new File(tmpPath);
+            if (!targetFile.isFile() || targetFile.length() <= 0) {
+                if (tmp == null || !tmp.isFile() || tmp.length() <= 0) {
+                    Log.w(TAG, "没有任何已落盘内容，清理空任务: " + id);
                     discard(id, targetFile, iconFile, row);
                     return true;
                 }
+                if (!moveFile(tmp, targetFile) || !targetFile.isFile()) {
+                    Log.w(TAG, "临时文件暂时无法搬入正式目录，保留任务: " + id);
+                    return false;
+                }
+                Log.i(TAG, "已从临时文件补齐主图: " + id);
             }
 
             // 缩略图缺失或损坏：重新生成；生成失败就把 real_icon_name 置空（前端回退默认图标）
@@ -546,6 +613,11 @@ public class FileImporter {
                     iconDir.mkdirs();
                 }
                 byte[] iconBytes = iconMake(targetFile, displayName);
+                boolean cameraPhoto = tmpPath.contains(File.separator + "photo_tmp" + File.separator);
+                if (iconBytes == null && cameraPhoto && isJpegFile(displayName)) {
+                    Log.w(TAG, "JPEG 无法完整解码，保留恢复任务: " + id);
+                    return false;
+                }
                 String written = null;
                 if (iconBytes != null && saveFile(iconBytes, new File(iconDir, iconName))) {
                     written = iconName;
@@ -554,8 +626,12 @@ public class FileImporter {
                         new JSONArray().put(written == null ? JSONObject.NULL : written).put(id));
             }
 
-            // 都齐了 → 补提交（事务），可见性在这里切换
+            dbHelper.db_run("UPDATE pending_file SET size = ?, tmp_photo_path = ? WHERE id = ?",
+                    new JSONArray().put(targetFile.length()).put("").put(id));
             promote(id);
+            if (tmp != null && tmp.isFile() && !tmp.equals(targetFile)) {
+                deleteQuietly(tmp);
+            }
             return true;
         } catch (Exception e) {
             Log.e(TAG, "修复未就绪记录失败: " + id, e);
@@ -667,14 +743,17 @@ public class FileImporter {
             dataDir.mkdirs();
         }
         File finalFile = new File(dataDir, ticket.realFileName);
-        if (finalFile.isFile()) {
-            //noinspection ResultOfMethodCallIgnored
-            finalFile.delete();
+        boolean alreadyInDataDir = ticket.targetFile.getAbsolutePath().equals(finalFile.getAbsolutePath());
+        if (!alreadyInDataDir) {
+            if (finalFile.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                finalFile.delete();
+            }
+            if (!moveFile(ticket.targetFile, finalFile)) {
+                throw new IOException("录像文件搬入正式目录失败");
+            }
+            ticket.targetFile = finalFile;
         }
-        if (!moveFile(ticket.targetFile, finalFile)) {
-            throw new IOException("录像文件搬入正式目录失败");
-        }
-        ticket.targetFile = finalFile;
 
         // 缩略图（首帧）；画面里已经烧好水印，失败不阻塞入库
         String iconWritten = null;
@@ -699,19 +778,24 @@ public class FileImporter {
                 size, extensionOf(ticket.displayName));
     }
 
-    /** 录像失败/取消：删待入表、半成品文件与缩略图。 */
+    /** 没有可播放内容时才撤销；可播放的完整/分片文件和 pending 都留给启动恢复。 */
     public void abortVideo(VideoTicket ticket) {
         if (ticket == null) return;
+        File finalFile = new File(dataDirectory(), ticket.realFileName);
+        boolean sameFile = ticket.targetFile.getAbsolutePath().equals(finalFile.getAbsolutePath());
+        if (isPlayableVideo(ticket.targetFile) || (!sameFile && isPlayableVideo(finalFile))) {
+            Log.i(TAG, "录像已有可播放内容，保留待恢复任务: " + ticket.fileId);
+            return;
+        }
         try {
             dbHelper.db_run("DELETE FROM pending_file WHERE id = ?", new JSONArray().put(ticket.fileId));
         } catch (Exception e) {
             Log.e(TAG, "回滚录像记录失败", e);
         }
-        if (ticket.targetFile.isFile()) {
-            //noinspection ResultOfMethodCallIgnored
-            ticket.targetFile.delete();
-        }
+        deleteQuietly(ticket.targetFile);
+        if (!sameFile) deleteQuietly(finalFile);
         deleteQuietly(new File(iconDirectory(), ticket.fileId + "_icon.png"));
+        deleteVideoPendingDir(ticket.fileId);
     }
 
     /** 探测文件是否是可播放的视频。分片 MP4 的 mvhd 时长可能为 0，不能只看 duration。 */
@@ -877,7 +961,7 @@ public class FileImporter {
         dir.delete();
     }
 
-    /** 启动扫描待入库目录：已入库就删、可播就补入库、不可播就丢弃。 */
+    /** 启动扫描待入库目录：同时识别临时 .part 和已搬入 app_data、尚未提交的视频。 */
     public int scanPendingVideoDirs() {
         File root = new File(context.getFilesDir(), "video_pending");
         File[] dirs = root.listFiles();
@@ -888,70 +972,54 @@ public class FileImporter {
             String fileId = dir.getName();
             try {
                 if (dbHelper.db_get("SELECT id FROM file WHERE id = ?", new JSONArray().put(fileId)) != null) {
-                    deleteVideoPendingDir(fileId);       // 已入库，只是目录没删
-                    continue;
-                }
-                File videoFile = null;
-                File[] children = dir.listFiles();
-                if (children != null) {
-                    for (File child : children) {
-                        if (child.getName().endsWith(".part")) {
-                            videoFile = child;
-                            break;
-                        }
-                    }
-                }
-                if (videoFile == null || !videoFile.isFile() || !isPlayableVideo(videoFile)) {
-                    Log.w(TAG, "待入库录像不可用，丢弃: " + fileId);
                     dbHelper.db_run("DELETE FROM pending_file WHERE id = ?", new JSONArray().put(fileId));
                     deleteVideoPendingDir(fileId);
                     continue;
                 }
-                // 可播：补做收尾入库
                 JSONObject pendingRow = dbHelper.db_get(
-                        "SELECT parent_dir_id, name, extension FROM pending_file WHERE id = ? AND op = 'import'",
+                        "SELECT * FROM pending_file WHERE id = ? AND op = 'import'",
                         new JSONArray().put(fileId));
                 if (pendingRow == null) {
                     deleteVideoPendingDir(fileId);
                     continue;
                 }
-                String parentDirId = pendingRow.optString("parent_dir_id", "root");
-                String extension = pendingRow.optString("extension", "mp4");
-                String realFileName = fileId + "." + extension;
-                File dataDir = dataDirectory();
-                if (!dataDir.isDirectory()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    dataDir.mkdirs();
+
+                String realFileName = pendingRow.optString("real_file_name", fileId + ".mp4");
+                File finalFile = new File(dataDirectory(), realFileName);
+                File partFile = null;
+                File[] children = dir.listFiles();
+                if (children != null) {
+                    for (File child : children) {
+                        if (child.getName().endsWith(".part")) {
+                            partFile = child;
+                            break;
+                        }
+                    }
                 }
-                File finalFile = new File(dataDir, realFileName);
-                if (finalFile.isFile()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    finalFile.delete();
+
+                File recoverable = null;
+                if (isPlayableVideo(finalFile)) {
+                    recoverable = finalFile;
+                } else if (partFile != null && isPlayableVideo(partFile)) {
+                    recoverable = partFile;
                 }
-                if (!moveFile(videoFile, finalFile)) {
-                    Log.e(TAG, "待入库录像搬移失败: " + fileId);
+                if (recoverable == null) {
+                    Log.w(TAG, "待入库录像没有可播放内容，清理空任务: " + fileId);
+                    dbHelper.db_run("DELETE FROM pending_file WHERE id = ?", new JSONArray().put(fileId));
+                    deleteQuietly(finalFile);
+                    deleteQuietly(new File(iconDirectory(), fileId + "_icon.png"));
+                    deleteVideoPendingDir(fileId);
                     continue;
                 }
-                long size = finalFile.length();
-                String iconWritten = null;
-                byte[] thumb = videoThumbnail(finalFile);
-                File iconDir = iconDirectory();
-                if (!iconDir.isDirectory()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    iconDir.mkdirs();
-                }
-                String iconName = fileId + "_icon.png";
-                if (thumb != null && saveFile(thumb, new File(iconDir, iconName))) {
-                    iconWritten = iconName;
-                }
-                dbHelper.db_run("UPDATE pending_file SET size = ?, real_icon_name = ? WHERE id = ?",
-                        new JSONArray().put(size).put(iconWritten == null ? JSONObject.NULL : iconWritten).put(fileId));
-                promote(fileId);
-                deleteVideoPendingDir(fileId);
+
+                VideoTicket ticket = new VideoTicket(fileId, realFileName, recoverable,
+                        pendingRow.optString("name", realFileName),
+                        pendingRow.optString("parent_dir_id", "root"));
+                finishVideo(ticket);
                 recovered++;
-                Log.i(TAG, "已从待入库目录恢复录像: " + fileId);
+                Log.i(TAG, "已恢复待入库录像: " + fileId);
             } catch (Exception e) {
-                Log.e(TAG, "恢复待入库录像失败: " + dir.getName(), e);
+                Log.e(TAG, "恢复待入库录像失败，保留任务和文件: " + dir.getName(), e);
             }
         }
         return recovered;
@@ -966,6 +1034,35 @@ public class FileImporter {
 
     private File iconDirectory() {
         return new File(context.getFilesDir(), ICON_DIR_NAME);
+    }
+
+    /** 临时文件仍被任务引用时，启动清理必须保留；查询失败也按保留处理。 */
+    public boolean isPendingTempFile(File file) {
+        if (file == null) return false;
+        try {
+            return dbHelper.db_get("SELECT id FROM pending_file WHERE tmp_photo_path = ?",
+                    new JSONArray().put(file.getAbsolutePath())) != null;
+        } catch (Exception e) {
+            Log.e(TAG, "检查临时文件任务引用失败，按仍有任务处理", e);
+            return true;
+        }
+    }
+
+    /** 会话目录仍被未完成任务引用时，GC 和正常退出都不能删除它。 */
+    public boolean hasPendingWorkIn(File directory) {
+        if (directory == null) return false;
+        String prefix = directory.getAbsolutePath() + File.separator;
+        try {
+            JSONArray rows = dbHelper.db_all("SELECT tmp_photo_path FROM pending_file", new JSONArray());
+            for (int i = 0; i < rows.length(); i++) {
+                String path = rows.optJSONObject(i).optString("tmp_photo_path", "");
+                if (path.startsWith(prefix)) return true;
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "检查会话目录待恢复任务失败，按仍有任务处理", e);
+            return true;
+        }
+        return false;
     }
 
     /** 导入中转目录（与 app_data 同分区，rename 才能原子） */
@@ -995,7 +1092,7 @@ public class FileImporter {
         if (children == null) return 0;
         int removed = 0;
         for (File child : children) {
-            if (child.isFile() && child.delete()) {
+            if (child.isFile() && !isPendingTempFile(child) && child.delete()) {
                 removed++;
             }
         }
@@ -1128,6 +1225,11 @@ public class FileImporter {
 
     static boolean isImageFile(String filename) {
         return filename != null && filename.toLowerCase().matches(".*\\.(jpg|jpeg|png|gif|bmp|webp|svg)$");
+    }
+
+    private static boolean isJpegFile(String filename) {
+        String extension = extensionOf(filename);
+        return "jpg".equalsIgnoreCase(extension) || "jpeg".equalsIgnoreCase(extension);
     }
 
     static boolean saveFile(byte[] data, File targetFile) {

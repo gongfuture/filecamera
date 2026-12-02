@@ -128,7 +128,7 @@ public final class CameraSessionStore {
         }
     }
 
-    /** 删除当前会话目录（本次没有任何照片、或正常退出后清理中转文件时调用）。 */
+    /** 删除当前会话目录；仍有 pending 引用时保留，等启动恢复完成后再由 GC 回收。 */
     public static void clearCurrent(Context context) {
         File dir;
         synchronized (LOCK) {
@@ -139,6 +139,10 @@ public final class CameraSessionStore {
             resetRecordsLocked();
         }
         if (dir != null) {
+            if (new FileImporter(context).hasPendingWorkIn(dir)) {
+                Log.i(TAG, "拍照会话仍含待恢复任务，保留目录: " + dir.getAbsolutePath());
+                return;
+            }
             deleteRecursively(dir);
             Log.i(TAG, "拍照会话目录已清理: " + dir.getAbsolutePath());
         }
@@ -233,18 +237,20 @@ public final class CameraSessionStore {
      * 回收历史会话目录：
      * - 空目录（一张没拍/已全部入库）超过 1 小时即删；
      * - 其余超过 24 小时删除。
-     * 这里只清理"拍摄中转文件"，不影响任何已入库的照片（照片在 app_data 里）。
+     * 这里只清理无任务引用的"拍摄中转文件"，不影响已入库或仍待恢复的照片。
      */
     public static void gcOldSessions(Context context) {
         File root = getSessionRoot(context);
         File[] dirs = root.listFiles();
         if (dirs == null) return;
         long now = System.currentTimeMillis();
+        FileImporter importer = new FileImporter(context);
         for (File dir : dirs) {
             if (!dir.isDirectory() || !dir.getName().startsWith(SESSION_DIR_PREFIX)) continue;
             synchronized (LOCK) {
                 if (currentSessionDir != null && currentSessionDir.equals(dir)) continue;
             }
+            if (importer.hasPendingWorkIn(dir)) continue;
             File[] children = dir.listFiles();
             boolean onlyManifest = children == null || children.length == 0
                     || (children.length == 1 && MANIFEST_FILE_NAME.equals(children[0].getName()));

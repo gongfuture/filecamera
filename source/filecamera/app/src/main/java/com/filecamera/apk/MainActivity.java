@@ -822,7 +822,9 @@ public class MainActivity extends AppCompatActivity {
         try {
             File[] files = new File(getFilesDir(), "copy_tmp").listFiles();
             if (files == null) return;
+            FileImporter importer = new FileImporter(this);
             for (File file : files) {
+                if (importer.isPendingTempFile(file)) continue;
                 //noinspection ResultOfMethodCallIgnored
                 file.delete();
             }

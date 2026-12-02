@@ -102,7 +102,6 @@ public class CameraActivity extends AppCompatActivity {
     private static final String PREF_FLASH_MODE = "flash_mode";
     // GPS 优先策略：GPS 定位在此时间窗口内仍有效时，忽略网络定位结果
     private static final long GPS_PRIORITY_TIMEOUT_MS = 15000L;
-    private static final int MAX_WATERMARK_LINE_WIDTH_DP = 260;
     private static final String[] REQUIRED_PERMISSIONS = {
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,
@@ -172,6 +171,8 @@ public class CameraActivity extends AppCompatActivity {
     private Camera2Controller camera2Controller;
     /** 快门瞬间抓拍的水印快照，等照片真正落盘后继续处理 */
     private CapturedState pendingCapturedState;
+    private FileImporter.PhotoTicket pendingPhotoTicket;
+    private FileImporter.PhotoTicket pendingOriginalPhotoTicket;
 
     // 手势和方向
     private ScaleGestureDetector scaleGestureDetector;
@@ -854,9 +855,13 @@ public class CameraActivity extends AppCompatActivity {
         @Override
         public void onPhotoReady(File photoFile) {
             CapturedState state = pendingCapturedState;
+            FileImporter.PhotoTicket photoTicket = pendingPhotoTicket;
+            FileImporter.PhotoTicket originalTicket = pendingOriginalPhotoTicket;
             pendingCapturedState = null;
+            pendingPhotoTicket = null;
+            pendingOriginalPhotoTicket = null;
             if (state == null) state = captureStateSnapshot();
-            processCapturedImage(photoFile, state);
+            processCapturedImage(photoFile, state, photoTicket, originalTicket);
         }
 
         @Override
@@ -868,6 +873,10 @@ public class CameraActivity extends AppCompatActivity {
         @Override
         public void onPhotoError(String message) {
             pendingCapturedState = null;
+            fileImporter.abortPhoto(pendingPhotoTicket);
+            fileImporter.abortPhoto(pendingOriginalPhotoTicket);
+            pendingPhotoTicket = null;
+            pendingOriginalPhotoTicket = null;
             handlePhotoError(message, new Exception(message));
         }
 
@@ -991,13 +1000,25 @@ public class CameraActivity extends AppCompatActivity {
         isCaptureProcessing = true;
         setCaptureButtonEnabled(false);
 
+        pendingPhotoTicket = null;
+        pendingOriginalPhotoTicket = null;
         try {
             File photoFile = createImageFile();
+            pendingPhotoTicket = fileImporter.beginPhoto(photoFile, targetDirId, photoFile.getName());
+            if (cameraConfig != null && cameraConfig.save_original) {
+                File originalFile = originalImageFile(photoFile);
+                pendingOriginalPhotoTicket = fileImporter.beginPhoto(
+                        originalFile, targetDirId, originalFile.getName());
+            }
             // 快门瞬间抓拍水印位图与 GPS，保证「所见即所得」
             pendingCapturedState = captureStateSnapshot();
             camera2Controller.takePhoto(photoFile);
-        } catch (IOException e) {
+        } catch (Exception e) {
             pendingCapturedState = null;
+            fileImporter.abortPhoto(pendingPhotoTicket);
+            fileImporter.abortPhoto(pendingOriginalPhotoTicket);
+            pendingPhotoTicket = null;
+            pendingOriginalPhotoTicket = null;
             handlePhotoError("创建文件失败", e);
         }
     }
@@ -1069,8 +1090,10 @@ public class CameraActivity extends AppCompatActivity {
         videoTicket = null;
         boolean saved = false;
 
-        if (error != null || file == null || !file.isFile() || file.length() <= 0) {
-            Log.e(TAG, "录像失败", error);
+        if (error != null) {
+            Log.w(TAG, "录像收尾伴随错误，仍优先尝试保存可播放内容", error);
+        }
+        if (file == null || !file.isFile() || file.length() <= 0) {
             if (ticket != null) fileImporter.abortVideo(ticket);
             showTopToast("录像失败");
         } else {
@@ -1392,15 +1415,19 @@ public class CameraActivity extends AppCompatActivity {
      * <p>这里刻意采用同步处理（与改造前一致）：处理期间界面会短暂停顿，
      * 但「拍一张→存一张→恢复快门」是一串顺行流程，不会与下一张或退出动作交叉，时序最简单。
      */
-    private void processCapturedImage(final File photoFile, final CapturedState state) {
+    private void processCapturedImage(final File photoFile, final CapturedState state,
+                                      FileImporter.PhotoTicket photoTicket,
+                                      FileImporter.PhotoTicket originalTicket) {
         final boolean syncAlbum = cameraConfig != null && cameraConfig.sync_album;
-        final boolean saveOriginal = cameraConfig != null && cameraConfig.save_original;
 
-        File originalFile = null;
+        File originalFile = originalTicket == null ? null : originalTicket.sourceFile;
         try {
+            if (photoTicket == null) {
+                photoTicket = fileImporter.beginPhoto(photoFile, targetDirId, photoFile.getName());
+            }
             // 备份无水印原图：先复制原始捕获，再走与水印图完全相同的处理管线（旋转/EXIF/GPS），只是不叠加任何叠加层
-            if (saveOriginal) {
-                originalFile = copyOriginalImage(photoFile);
+            if (originalTicket != null) {
+                copyOriginalImage(photoFile, originalFile);
                 processImageOverlays(originalFile.getAbsolutePath(), false, state);
             }
             processImageOverlays(photoFile.getAbsolutePath(), true, state);
@@ -1418,12 +1445,11 @@ public class CameraActivity extends AppCompatActivity {
                 }
             }
 
-            // 合成完成 → 立刻在 Java 层入库（FileImporter 负责查重命名/缩略图/落盘/写库），
-            // 入库成功才把记录放进本次会话清单；照片文件此时已被移入 app_data。
-            JSONObject watermarkedRecord = fileImporter.importLocalFile(photoFile, targetDirId, photoFile.getName());
+            // 正式提交成功后 pending 才会注销；处理中途被杀时由启动恢复继续使用同一条任务。
+            JSONObject watermarkedRecord = fileImporter.finishPhoto(photoTicket);
             CameraSessionStore.addRecord(this, watermarkedRecord);
-            if (originalFile != null) {
-                JSONObject originalRecord = fileImporter.importLocalFile(originalFile, targetDirId, originalFile.getName());
+            if (originalTicket != null) {
+                JSONObject originalRecord = fileImporter.finishPhoto(originalTicket);
                 CameraSessionStore.addRecord(this, originalRecord);
             }
         } catch (Throwable e) {
@@ -1525,20 +1551,38 @@ public class CameraActivity extends AppCompatActivity {
      * 将刚拍摄、尚未叠加水印的原始照片复制为同目录下的 "*_原图.jpg" 文件，
      * 随后由 processImageOverlays 统一完成旋转和 EXIF 处理
      */
-    private File copyOriginalImage(File photoFile) throws IOException {
+    private File originalImageFile(File photoFile) {
         String name = photoFile.getName();
         int dotIndex = name.lastIndexOf('.');
         String originalName = (dotIndex > 0 ? name.substring(0, dotIndex) : name) + "_原图.jpg";
-        File originalFile = new File(photoFile.getParentFile(), originalName);
-        try (java.io.InputStream in = new java.io.FileInputStream(photoFile);
-             FileOutputStream out = new FileOutputStream(originalFile)) {
-            byte[] buf = new byte[8192];
-            int len;
-            while ((len = in.read(buf)) > 0) {
-                out.write(buf, 0, len);
+        return new File(photoFile.getParentFile(), originalName);
+    }
+
+    private void copyOriginalImage(File photoFile, File originalFile) throws IOException {
+        File staged = new File(originalFile.getAbsolutePath() + ".copy");
+        try {
+            try (java.io.InputStream in = new java.io.FileInputStream(photoFile);
+                 FileOutputStream out = new FileOutputStream(staged)) {
+                byte[] buf = new byte[8192];
+                int len;
+                while ((len = in.read(buf)) > 0) {
+                    out.write(buf, 0, len);
+                }
+                out.getFD().sync();
+            }
+            replaceFileAtomically(staged, originalFile);
+        } finally {
+            if (staged.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                staged.delete();
             }
         }
-        return originalFile;
+    }
+
+    private static void replaceFileAtomically(File staged, File target) throws IOException {
+        java.nio.file.Files.move(staged.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private void copyToDcim(File sourceFile) throws IOException {
@@ -1642,41 +1686,55 @@ public class CameraActivity extends AppCompatActivity {
             }
         }
 
-        try (FileOutputStream out = new FileOutputStream(imagePath)) {
-            finalBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out);
-        }
-        finalBitmap.recycle();
+        File staged = new File(imagePath + ".processing");
+        try {
+            try (FileOutputStream out = new FileOutputStream(staged)) {
+                if (!finalBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)) {
+                    throw new IOException("照片编码失败");
+                }
+                out.flush();
+                out.getFD().sync();
+            }
+            finalBitmap.recycle();
 
-        ExifInterface newExif = new ExifInterface(imagePath);
+            ExifInterface newExif = new ExifInterface(staged);
+            copyExifTags(oldExif, newExif);
+            newExif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(ExifInterface.ORIENTATION_NORMAL));
 
-        copyExifTags(oldExif, newExif);
+            if (newExif.getAttribute(ExifInterface.TAG_DATETIME) == null) {
+                String currentTimestamp = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.getDefault()).format(new Date());
+                newExif.setAttribute(ExifInterface.TAG_DATETIME, currentTimestamp);
+                newExif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, currentTimestamp);
+                newExif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, currentTimestamp);
+            }
 
-        newExif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(ExifInterface.ORIENTATION_NORMAL));
+            if (state.gpsValid) {
+                Log.d(TAG, "正在写入拍摄瞬间的 GPS 信息到 EXIF");
+                Location location = new Location("");
+                location.setLatitude(state.lat);
+                location.setLongitude(state.lon);
+                location.setAltitude(state.alt);
+                newExif.setGpsInfo(location);
+            } else {
+                Log.w(TAG, "最终未写入 GPS 信息。");
+                if (applyOverlays && !gpsWarningShown) {
+                    // 每个会话只提示一次（连续拍照时不反复弹窗挡住快门），原图不重复提示
+                    gpsWarningShown = true;
+                    showTopToast("GPS信号弱，未写入位置信息");
+                }
+            }
 
-        if (newExif.getAttribute(ExifInterface.TAG_DATETIME) == null) {
-            String currentTimestamp = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.getDefault()).format(new Date());
-            newExif.setAttribute(ExifInterface.TAG_DATETIME, currentTimestamp);
-            newExif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, currentTimestamp);
-            newExif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, currentTimestamp);
-        }
-
-        if (state.gpsValid) {
-            Log.d(TAG, "正在写入拍摄瞬间的 GPS 信息到 EXIF");
-            Location location = new Location("");
-            location.setLatitude(state.lat);
-            location.setLongitude(state.lon);
-            location.setAltitude(state.alt);
-            newExif.setGpsInfo(location);
-        } else {
-            Log.w(TAG, "最终未写入 GPS 信息。");
-            if (applyOverlays && !gpsWarningShown) {
-                // 每个会话只提示一次（连续拍照时不反复弹窗挡住快门），原图不重复提示
-                gpsWarningShown = true;
-                showTopToast("GPS信号弱，未写入位置信息");
+            newExif.saveAttributes();
+            try (FileOutputStream out = new FileOutputStream(staged, true)) {
+                out.getFD().sync();
+            }
+            replaceFileAtomically(staged, new File(imagePath));
+        } finally {
+            if (staged.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                staged.delete();
             }
         }
-
-        newExif.saveAttributes();
     }
 
     private void copyExifTags(ExifInterface oldExif, ExifInterface newExif) {
@@ -2077,7 +2135,7 @@ public class CameraActivity extends AppCompatActivity {
         // 使用固定 px 字号，避免系统字体缩放（老年模式 fontScale）影响烧进照片的文字大小
         textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, wmDp(size));
         textView.setTypeface(Typeface.DEFAULT, typefaceStyle);
-        textView.setMaxWidth(wmPx(MAX_WATERMARK_LINE_WIDTH_DP * watermarkConfig.scale));
+        textView.setMaxWidth(wmPx(AppConfig.MAX_WATERMARK_LINE_WIDTH_DP * watermarkConfig.scale));
         textView.setFontFeatureSettings("tnum");
         return textView;
     }
