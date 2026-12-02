@@ -1,6 +1,6 @@
 # 巡查相机 · 交接文档（新会话从这里开始）
 
-> 最后更新：2026-11-13（本地 `master`）
+> 最后更新：2026-12-02（本地 `master`）
 > 当前状态：**Camera2 迁移 + 边录边烧已完成**；录像直接输出标准 `.mp4`（带水印 + 音频），
 > 分片封装保证录制中被杀也能恢复。旧的 `.wmp4` 只保留只读播放兼容。
 > 下一步：真机回归竖拍/横拍/前后摄/闪光/变焦，以及第 13 节的收尾项。
@@ -85,10 +85,10 @@ v8 再加 `old_file_id`（copy 覆盖时记录旧目标行，崩溃恢复先补�
 
 ```
 files/
-  app_data/<id>.<ext>              已入库的正式文件（只有完整已提交才会出现在这里）
+  app_data/<id>.<ext>              正式目录；文件先搬入再由 promote 提交，崩溃时可能有待恢复文件
   icons/<id>_icon.png              缩略图（图片是缩放图；视频是"带水印的首帧"）
-  copy_tmp/<id>.<ext>              复制大文件的临时文件（写完 rename 到 app_data/icons，启动清空）
-  photo_tmp/session_<id>/          拍照会话临时目录（CameraSessionStore，启动 gc）
+  copy_tmp/<id>.<ext>              复制大文件的临时文件（写完 rename 到 app_data/icons，启动清理无任务引用文件）
+  photo_tmp/session_<id>/          拍照会话临时目录（CameraSessionStore，GC 跳过 pending 引用目录）
   video_pending/<id>/              录像待入库目录（★ 关键）
       <id>.mp4.part                录像数据（Camera2 + GL 边录边烧，分片 MP4）
 ```
@@ -146,7 +146,7 @@ files/
 ## 5. 关键流程
 
 ### 5.1 拍照
-`CameraActivity.takePhoto()` → 拍照快照（水印位图 + GPS + 配置）→ 同步合成 → `FileImporter.importLocalFile()` → 入库 → 会话记录 → 退出时通过 `RESULT_OK` 把新增记录回传前端
+`CameraActivity.takePhoto()` → `FileImporter.beginPhoto()` 先注册主图/可选原图 → 拍照快照（水印位图 + GPS + 配置）→ JPEG 落盘 → 同目录临时文件处理并 `fsync`、原子替换 → `finishPhoto()` 沿用 pending 入库 → 会话记录 → 退出时通过 `RESULT_OK` 把新增记录回传前端
 
 ### 5.2 录像（Camera2 + 边录边烧）
 ```
@@ -159,8 +159,8 @@ startRecording()
 
 stop → signalEndOfInputStream / 音频 EOS
   → muxer.close() → finishVideo():
-      ① 探测可播 ② 首帧缩略图（画面已带水印）③ move 到 app_data/<id>.mp4
-      ④ promote() ⑤ 删除 video_pending/<id>/
+      ① 探测可播 ② move 到 app_data/<id>.mp4（已在正式目录则跳过）
+      ③ 首帧缩略图（画面已带水印）④ promote() ⑤ 删除 video_pending/<id>/
 ```
 旋转：始终按传感器方向编码横屏，`Mp4OrientationData(jpegRotation)` 写 tkhd；
 竖拍/横拍/倒置都由播放器按元数据转正，水印位图在编码前按同一角度预旋转。
@@ -168,23 +168,20 @@ stop → signalEndOfInputStream / 音频 EOS
 ### 5.3 启动自愈（MainActivity.onCreate，主线程，静默）
 ```
 ① scanPendingVideoDirs()  先扫录像（必须在照片修复之前）
-     a. id 已在 file 表 → 删目录（入库成功但没删干净）
-     b. 视频可播        → 补做收尾并入库 → 删目录
-     c. 视频不可播/没有 → 丢弃目录 + 删 pending 行
+     a. id 已在 file 表 → 删残留 pending + 目录
+     b. 同时检查 app_data 最终文件和 .part；任一处可播 → finishVideo() 幂等补提交
+     c. 两处都没有可播内容 → 清理无效任务；恢复异常则保留任务和文件下次重试
 ② repairPendingTasks()   统一处理 pending_file 里剩下的任务，按 op 分派：
      import：照片等遗留 pending 行（跳过 .part/录像行）：
        a. 目录没了       → 丢弃
-       b. 主文件在       → 继续；不在 → 用 tmp_photo_path 补，补不回 → 丢弃
-       c. 缩略图不可用   → 用 app_data 里的主图重建
-          （判定 = 存在 + length>0 + inJustDecodeBounds 能读出宽高；
-            只判 isFile() 会漏掉"被杀在 saveFile 中间"留下的 0 字节/半截 PNG）
-       d. 齐了           → 补提交（pending → file）
+       b. 主文件在       → 继续；不在 → 用 tmp_photo_path 补；完全没内容才清理空任务
+       c. 相机 JPEG 必须能完整解码；不能解码或搬移失败 → 保留任务，不能提交坏图
+          （普通导入仍允许缩略图失败后回退默认图标，不阻塞大文件导入）
+       d. 缩略图不可用   → 用 app_data 里的主图重建，更新 size 后 promote
      copy：主文件完整（或 tmp 完整可搬）→ 补提交；否则删孤儿文件/坏记录
      delete：file 行还在就删行，再补删物理文件；删不掉保留任务下次重试
-③ cleanImportTempDir()    清 import_tmp 里的孤儿 .tmp（被杀在"URI→临时文件"拷贝阶段，
-                          那时还没有 pending 行，没人引用）
-                          ★ 必须在 ② 之后：修复要靠 pending 行里的 tmp_photo_path 补主图
-④ cleanCopyTempDir()      清 copy_tmp 里的复制临时文件（同样必须在 ② 之后）
+③ cleanImportTempDir()    清 import_tmp 里的孤儿文件；pending 仍引用的临时文件跳过
+④ cleanCopyTempDir()      清 copy_tmp 里的复制临时文件；pending 仍引用的临时文件跳过
 ```
 
 ### 5.4 文件 / 文件夹导入（原生统一入口）
@@ -250,7 +247,7 @@ JS: await callAndroidMethod(FilePicker, 'importPath', {dirId, mode:'file'|'dir'}
   导入进度只保留原生这一层；H5 侧只留 `endImportOverlay()` 和失败数提示。
 - **复制/导出大文件必须流式**：`copyPhysicalFile` 和 `writeDirectoryToZip` 都是 64KB 缓冲，
   内存占用与文件大小无关；**不要再退回 `readFileToBytes`**，几 GB 录像在 512MB heap 上必 OOM。
-  复制先写 `files/copy_tmp/` 再 rename，`copy_tmp` 启动时清空（中断只会留下临时文件，不会留半截正式文件）。
+  复制先写 `files/copy_tmp/` 再 rename，启动只清理没有 pending 引用的临时文件（修复失败时不能删掉恢复依据）。
 - **删除顺序**：`delete_items` 先在事务里删 DB 行（异常直接抛、ROLLBACK），**COMMIT 之后**才删物理文件；
   物理文件删不掉只记日志。不要反过来先删文件——回滚时文件已经没了，DB 行会指向不存在的文件。
   覆盖同名文件的 `deleteFilesNow` 也是先删行、再删物理文件。
@@ -446,7 +443,7 @@ new FragmentedMp4Muxer.Builder(fileOutputStream)
 
 ```
 分支：master（推送到 Gitee：https://gitee.com/zjywchenhui/filecamera.git）
-最新发布：v20261114-01（闪光灯策略对齐 CameraX，快门声与闪光同步）
+最新发布：v20261202-01（拍摄中断恢复增强，视频长水印自动换行）
 ```
 
 发布流程（沿用之前的做法）：
@@ -488,7 +485,7 @@ CameraActivity.startRecording()
 | `Camera2GlRenderer` | EGL/GL：OES 相机纹理 + 水印位图 → 编码器 Surface；每帧 PTS |
 | `Camera2MuxerSink` | 等视频/音频格式齐 → addTrack → 分片写入；支持音频轨降级 |
 | `WatermarkBitmapRenderer` | 按画面尺寸画水印；边录边烧每秒重绘 |
-| `FileImporter` | 两阶段入库；录像 `beginVideo/finishVideo/abortVideo`；启动扫描恢复 |
+| `FileImporter` | 两阶段入库；照片 `beginPhoto/finishPhoto`；录像 `beginVideo/finishVideo/abortVideo`；启动扫描恢复 |
 
 ### 13.3 输出格式
 - 新录像：标准 `.mp4`，视频 H.264（1920×1080，约 10Mbps）+ 音频 AAC（44.1kHz 单声道 96kbps）；
